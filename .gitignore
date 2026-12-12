@@ -1,0 +1,10 @@
+/.esphome/
+**/.pioenvs/
+**/.piolibdeps/
+**/lib/
+**/src/
+**/platformio.ini
+secrets.yaml
+/.venv/
+.vscode/esphome.code-workspace
+.venv/

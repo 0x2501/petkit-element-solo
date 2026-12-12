@@ -1,0 +1,1351 @@
+###############################################################################
+# PetKit Fresh Element Solo — Core ESPHome Package
+#
+# Intended to be imported via `packages:` from a user-facing configuration
+# file (see petkit-element-solo.yaml in the repository root).
+#
+# Time source priority:
+#   1. Home Assistant time (synced to PCF8563 RTC on every sync)
+#   2. PCF8563 RTC (read on boot, used as fallback when HA is offline)
+#
+# API Wizard:
+#   - Feeder Battery Type (select: None, NiMH, Alkaline, Lithium)
+#
+# Dependencies:
+#   - https://github.com/cristianchelu/dispenser-schedule-card
+#
+###############################################################################
+# Sample usage for dispenser-schedule-card in Home Assistant Dashboard
+#
+# type: custom:dispenser-schedule-card
+# device:
+#   type: custom
+#   entity: sensor.petkit_fresh_element_solo_schedule
+#   actions:
+#     add: esphome.fresh_element_solo_set_scheduled_dispense
+#     edit: esphome.fresh_element_solo_set_scheduled_dispense
+#     remove: esphome.fresh_element_solo_remove_scheduled_dispense
+#   max_entries: 16
+#   min_amount: 1
+#   max_amount: 6
+#   step_amount: 1
+#   status_map:
+#     - 0 -> dispensed
+#     - 1 -> failed
+#     - 254 -> dispensing
+#     - 255 -> pending
+#   status_pattern: (?<id>[0-9]{1,2}),(?<hour>[0-9]{1,2}),(?<minute>[0-9]{1,2}),(?<amount>[0-9]{1,2}),(?<status>[0-9]{1,3}),?
+# unit_of_measurement:
+#   one: scoop
+#   other: scoops
+# alternate_unit:
+#   unit_of_measurement: g
+#   conversion_factor: 8 # grams per scoop; do a few runs to confirm
+#   approximate: true
+# display:
+#   dispensed:
+#     icon: mdi:check-bold
+#   failed:
+#     color: var(--error-color)
+#     icon: mdi:clock-alert-outline
+#   dispensing:
+#     icon: mdi:clock-check-outline
+#   pending:
+#     icon: mdi:clock-outline
+#
+###############################################################################
+
+substitutions:
+  name: fresh-element-solo
+  friendly_name: "Petkit Fresh Element Solo"
+  device_description: "Petkit Fresh Element Solo Pet Feeder"
+  log_level: INFO
+
+  # Dispenser Schedule Card configuration
+  CONFIG_TIMEZONE: "America/Los_Angeles"   # https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
+  CONFIG_DISPENSE_UOM: "scoops"            # Unit shown in the schedule card
+  CONFIG_DISPENSE_MIN_AMOUNT: "1"          # Minimum scoops per feeding
+  CONFIG_DISPENSE_MAX_AMOUNT: "6"          # Maximum scoops per feeding
+  CONFIG_DISPENSE_AMOUNT_STEP: "1"         # Step size for the amount slider
+  STATUS_DISPENSED: "0"
+  STATUS_FAILED: "1"
+  STATUS_DISPENSING: "254"
+  STATUS_PENDING: "255"
+  MANUAL_DISPENSE_ID: "255"
+
+  # Internal constants
+  TAG: "petkit"
+  # Capped at 16 so schedule_text_sensor stays under Home Assistant's 255-char
+  # state limit (worst-case 16 entries * ~15 chars = 229 chars). Keep
+  # schedule_storage sized to MAX_ENTRIES * 5 ints.
+  MAX_ENTRIES: "16"
+
+  # Motor protection
+  MOTOR_PROTECTION_TIMEOUT: "10s"
+  UNJAM_ATTEMPTS: "2"
+  UNJAM_REVERSE_TIME: "1s"
+  UNJAM_DEAD_TIME: "300ms"
+
+  # Sounds
+  STARTUP_SOUND: "scale_up:d=32,o=5,b=100:c,c#,d#,e,f#,g#,a#,b"
+  ERROR_SOUND: "siren:d=8,o=5,b=100:d,e,d,e,d,e,d,e"
+  FEED_SOUND: "feed1:d=4,o=5,b=140:8c,8e,8g,4c6"
+  CLEAR_SOUND: "scale:o=5,d=32,b=160,b=160:c,d,e,f,g,a,b,c6,b,a,g,f,e,d,c"
+
+esphome:
+  name: "${name}"
+  friendly_name: "${friendly_name}"
+  comment: "${device_description}"
+  on_boot:
+    then:
+      - logger.log:
+          format: "Booting up. Restoring schedule and setting initial state"
+          tag: "${TAG}"
+          level: DEBUG
+      - pcf8563.read_time:
+          id: rtc
+      - lambda: |-
+          auto now = id(rtc).now();
+          if (now.is_valid()) {
+            ESP_LOGI("rtc", "Restored system time from PCF8563: %s",
+                      now.strftime("%Y-%m-%d %H:%M:%S").c_str());
+          } else {
+            ESP_LOGW("rtc", "PCF8563 did not provide a valid time");
+          }
+      - rtttl.play: ${STARTUP_SOUND}
+      - light.turn_on:
+          id: led
+          effect: fast_blink
+      - script.execute: restore_schedule
+      - lambda: |-
+          id(feeder_state).publish_state("Waiting to dispense");
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+      sram1_as_iram: true
+
+api:
+  # Feed will keep working with no network, but expose it to HA when present.
+  # Do not reboot this offline-first appliance when Home Assistant is absent.
+  # Configure api.encryption.key in your main device YAML.
+  reboot_timeout: 0s
+  # Ask the user which battery chemistry they are using for the battery backup.
+  # This will set the appropriate curve to show battery percentage.
+  wizard:
+    pages:
+      - title: Battery Chemistry
+        description: "Which battery type are you using for the battery backup? This will set the appropriate curve to show battery percentage."
+        entities:
+          - id: battery_type
+  on_client_connected:
+    then:
+      - light.turn_on:
+          id: led
+          effect: None
+      - if:
+          condition:
+            lambda: |-
+              return !id(boot_logs_replayed) &&
+                     client_info.find("ESPHome Logs") != std::string::npos;
+          then:
+            - globals.set:
+                id: boot_logs_replayed
+                value: 'true'
+            - delay: 2s
+            - logger.replay_boot_logs:
+  on_client_disconnected:
+    if:
+      condition:
+        not:
+          api.connected:
+      then:
+        - light.turn_on:
+            id: led
+            effect: fast_blink
+  actions:
+    # Dispense a given number of scoops
+    - action: dispense
+      variables:
+        amount: int
+      then:
+        - script.execute:
+            id: start_dispense
+            entry_id: ${MANUAL_DISPENSE_ID}
+            amount: !lambda return amount;
+
+    # Add / update a scheduled feeding entry
+    - action: set_scheduled_dispense
+      variables:
+        id: int
+        hour: int
+        minute: int
+        amount: int
+      then:
+        - logger.log:
+            format: "Setting scheduled dispense for entry %d at %02d:%02d with %d ${CONFIG_DISPENSE_UOM}"
+            args: [int(id), int(hour), int(minute), int(amount)]
+            tag: ${TAG}
+            level: INFO
+        - if:
+            condition:
+              lambda: return id >= ${MAX_ENTRIES};
+            then:
+              - logger.log:
+                  format: "Maximum of ${MAX_ENTRIES} schedule entries supported"
+                  tag: ${TAG}
+                  level: ERROR
+            else:
+              - lambda: id(schedule)[id] = {hour, minute, amount, ${STATUS_PENDING}};
+              - component.update: schedule_text_sensor
+              - script.execute: save_schedule
+
+    # Remove a scheduled feeding entry
+    - action: remove_scheduled_dispense
+      variables:
+        id: int
+      then:
+        if:
+          condition:
+            lambda: return id(schedule).find(id) != id(schedule).end();
+          then:
+            - logger.log:
+                format: "Removing scheduled dispense for entry %d"
+                args: [int(id)]
+                tag: ${TAG}
+                level: INFO
+            - lambda: id(schedule).erase(id);
+            - component.update: schedule_text_sensor
+            - script.execute: save_schedule
+          else:
+            - logger.log:
+                format: "Entry %d not found in schedule"
+                args: [int(id)]
+                tag: ${TAG}
+                level: WARN
+
+ota:
+  - platform: esphome
+    encryption:
+
+logger:
+  level: ${log_level} # Change to DEBUG if you want to see a lot more output
+  boot_log_level: INFO
+  boot_log_buffer_size: 4kB
+  baud_rate: 0
+
+debug:
+  update_interval: 30s
+
+web_server:
+  port: 80
+
+wifi:
+  # Configure ssid, password, and optional use_address in your main device YAML.
+  # Never reboot just because Wi-Fi is down.
+  reboot_timeout: 0s
+
+###############################################################################
+# Globals
+###############################################################################
+globals:
+  # PetKit motor/scoop tracking
+  - id: scoops_count
+    type: int
+  - id: max_scoops
+    type: int
+  - id: food_sensor_count
+    type: int
+  - id: last_food_sensor_count
+    type: int
+    initial_value: '0'
+    restore_value: True
+  - id: last_food_scoops_count
+    type: int
+    initial_value: '0'
+    restore_value: True
+  - id: motor_start_millis
+    type: uint32_t
+    initial_value: '0'
+  - id: jam_attempt
+    type: int
+    initial_value: '0'
+    restore_value: False
+
+  # Schedule system
+  - id: schedule
+    # map<id, {hour, minute, amount, status}>
+    type: std::map<int, std::array<int, 4>>
+    restore_value: False
+  - id: schedule_storage
+    type: int[80]  # MAX_ENTRIES * 5 ints per slot (id, hour, minute, amount, status)
+    restore_value: True
+  - id: amount_dispensed_today
+    type: int
+    restore_value: True
+    initial_value: "0"
+  - id: manual_dispense_amount
+    type: int
+    restore_value: True
+    initial_value: "1"
+  - id: active_entry
+    type: int
+    initial_value: "${MANUAL_DISPENSE_ID}"
+    restore_value: False
+  - id: last_dispense_timestamp
+    type: int
+    initial_value: "0"
+    restore_value: True
+
+  # Boot logs
+  - id: boot_logs_replayed
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+###############################################################################
+# Time — PCF8563 RTC + Home Assistant
+###############################################################################
+time:
+  # The PCF8563 RTC provides time immediately on boot (read in on_boot)
+  # and serves as a fallback when Home Assistant is unreachable.
+  - platform: pcf8563
+    id: rtc
+    address: 0x51
+
+  # Home Assistant is the authoritative time source.  On every sync
+  # we write the current time to the PCF8563 so the RTC stays accurate.
+  - platform: homeassistant
+    id: ha_time
+    timezone: ${CONFIG_TIMEZONE}
+    on_time_sync:
+      then:
+        - logger.log:
+            format: "Synchronized system clock"
+            tag: ${TAG}
+            level: DEBUG
+        # Keep the RTC in sync with HA
+        - pcf8563.write_time:
+            id: rtc
+        # Detect day rollover in case the device was off at midnight
+        - if:
+            condition:
+              lambda: return (id(ha_time).now().timestamp / 86400) != (id(last_dispense_timestamp) / 86400);
+            then:
+              - logger.log:
+                  format: "Detected a new day since last dispense"
+                  tag: ${TAG}
+                  level: INFO
+              - script.execute: reset_day
+    on_time:
+      # Check the schedule every minute
+      - hours: "*"
+        minutes: "*"
+        seconds: 0
+        then:
+          script.execute: check_schedule
+
+      # Reset daily stats at midnight
+      - hours: 0
+        minutes: 0
+        seconds: 0
+        then:
+          script.execute: reset_day
+
+      # Hourly food-level check (7 AM – 10 PM)
+      - hours: 7-22
+        minutes: 0
+        seconds: 0
+        then:
+          - lambda: |-
+              id(check_food_level)->execute(
+                /* food_dispensed = */ false,
+                /* play_sound = */ true,
+                /* send_event = */ false);
+
+###############################################################################
+# Hardware — outputs, LED, buzzer, UART
+###############################################################################
+output:
+  - id: led_output
+    platform: ledc
+    pin:
+      number: GPIO5
+      ignore_strapping_warning: true
+  - platform: ledc
+    pin: GPIO16
+    id: rtttl_output
+
+light:
+  - platform: monochromatic
+    name: Status Led
+    id: led
+    output: led_output
+    effects:
+      - strobe:
+          name: fast_blink
+          colors:
+            - state: true
+              brightness: 100%
+              duration: 125ms
+            - state: false
+              duration: 125ms
+      - pulse:
+          name: slow_glow
+          transition_length: 1s
+          update_interval: 2s
+          min_brightness: 25%
+          max_brightness: 100%
+    internal: True
+
+rtttl:
+  output: rtttl_output
+
+uart:
+  tx_pin: GPIO1
+  rx_pin: GPIO3
+  baud_rate: 9600
+
+i2c:
+  sda:
+    number: GPIO15
+    ignore_strapping_warning: true
+  scl: GPIO4
+  scan: true
+
+###############################################################################
+# Scripts
+###############################################################################
+script:
+  # Sound helper to respect mute_sounds switch
+  - id: play_rtttl
+    parameters:
+      song_str: string
+    then:
+      - if:
+          condition:
+            lambda: return !(id(mute_sounds).state);
+          then:
+            - rtttl.play:
+                rtttl: !lambda 'return song_str;'
+
+  # ── Motor protection watchdog ──────────────────────────────────────────────
+  #
+  # If no scoop is detected within the timeout, try to unjam via unjam_feeder
+  # up to ${UNJAM_ATTEMPTS} times per scoop. If all attempts fail, kill the
+  # motor, play the error siren, and report failure.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: motor_protection
+    mode: restart
+    then:
+      - delay: ${MOTOR_PROTECTION_TIMEOUT}
+      - if:
+          condition:
+            lambda: return id(jam_attempt) < ${UNJAM_ATTEMPTS};
+          then:
+            - script.execute: unjam_feeder
+          else:
+            - switch.turn_off: enable_feeder_motor
+            - logger.log:
+                level: ERROR
+                format: "Motor timeout: %d/%d scoops served after %d unjam attempts, jam"
+                args: [ id(scoops_count), id(max_scoops), id(jam_attempt) ]
+            - text_sensor.template.publish:
+                id: feeder_state
+                state: "Jam / motor timeout"
+            - rtttl.play: ${ERROR_SOUND}
+            - lambda: |-
+                id(feed_sensor).update();
+                if (!std::isnan(id(feed_sensor_total).state)) {
+                  id(food_sensor_count) = (int) id(feed_sensor_total).state;
+                }
+                id(last_food_sensor_count) = id(food_sensor_count);
+                id(last_food_scoops_count) = id(scoops_count);
+                id(dispensed_food_quantity).update();
+                id(dispensed_food_scoops).update();
+            - script.execute:
+                id: end_dispense
+                dispensed: !lambda return id(scoops_count);
+                status: ${STATUS_FAILED}
+            - switch.turn_off: feed_forward
+
+  # ── unjam_feeder ───────────────────────────────────────────────────────────
+  #
+  # Runs as its own script because turning off feed_forward stops
+  # motor_protection. Reverses the motor briefly (with sensors off so reverse
+  # motion does not trigger false scoop counts), then resumes feed_forward
+  # (which restarts motor_protection).
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: unjam_feeder
+    mode: single
+    then:
+      - lambda: id(jam_attempt) += 1;
+      - logger.log:
+          level: WARN
+          format: "Motor timeout (%d/%d scoops), unjam attempt %d/${UNJAM_ATTEMPTS}"
+          args: [ id(scoops_count), id(max_scoops), id(jam_attempt) ]
+      - text_sensor.template.publish:
+          id: feeder_state
+          state: "Unjamming"
+      - switch.turn_off: feed_forward
+      - delay: ${UNJAM_DEAD_TIME}
+      - switch.turn_on: feed_reverse
+      - delay: ${UNJAM_REVERSE_TIME}
+      - switch.turn_off: feed_reverse
+      - delay: ${UNJAM_DEAD_TIME}
+      - switch.turn_on: feed_forward
+
+  # start_dispense ────────────────────────────────────────────────────────────
+  #
+  # This bridges the scheduling framework with PetKit's physical motor control.
+  # It guards against concurrent triggers, records active_entry and timestamp,
+  # sets the status to DISPENSING, then hands off to actuate_feeder which
+  # drives the motor and counts scoops via the hall sensor.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: start_dispense
+    parameters:
+      entry_id: int
+      amount: int
+    then:
+      - if:
+          condition:
+            or:
+              - switch.is_on: feed_forward
+              - switch.is_on: feed_reverse
+              - script.is_running: unjam_feeder
+          then:
+            - logger.log:
+                format: "Ignoring dispense request — feeder is already busy"
+                tag: ${TAG}
+                level: WARN
+          else:
+            - globals.set:
+                id: active_entry
+                value: !lambda return entry_id;
+            - globals.set:
+                id: last_dispense_timestamp
+                value: !lambda return id(ha_time).now().timestamp;
+            - script.execute:
+                id: update_schedule_status
+                status: ${STATUS_DISPENSING}
+            - if:
+                condition:
+                  lambda: return amount <= 0;
+                then:
+                  - logger.log:
+                      format: "Skipping dispense — amount is 0"
+                      tag: ${TAG}
+                      level: DEBUG
+                else:
+                  - script.execute:
+                      id: actuate_feeder
+                      scoops: !lambda return amount;
+
+  # actuate_feeder ────────────────────────────────────────────────────────────
+  #
+  # Turns the motor on; the motor_sensor binary_sensor counts scoops via
+  # hall-effect pulses and turns the motor off when the target is reached.
+  # end_dispense is called from the motor_sensor's on_press when
+  # scoops_count >= max_scoops.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: actuate_feeder
+    parameters:
+      scoops: int
+    then:
+      - if:
+          condition:
+            lambda: return scoops > 0;
+          then:
+            - logger.log:
+                format: "Serving %d scoops"
+                args: [ scoops ]
+                tag: ${TAG}
+                level: INFO
+            - lambda: |-
+                id(play_rtttl)->execute("one_short:d=4,o=5,b=100:16e6");
+                id(scoops_count) = 0;
+                id(food_sensor_count) = 0;
+                id(jam_attempt) = 0;
+                id(max_scoops) = scoops;
+            - pulse_counter.set_total_pulses:
+                id: feed_sensor
+                value: 0
+            - switch.turn_on: feed_forward
+
+  # end_dispense ──────────────────────────────────────────────────────────────
+  #
+  # Called when motor finishes or on failure. Updates daily totals, schedule
+  # entry status, fires HA events, and checks the food level.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: end_dispense
+    parameters:
+      dispensed: int
+      status: int
+    then:
+      # Update daily accumulator
+      - lambda: id(amount_dispensed_today) = id(amount_dispensed_today) + dispensed;
+      - component.update: amount_dispensed_today_sensor
+      # Update schedule entry status
+      - script.execute:
+          id: update_schedule_status
+          status: !lambda return status;
+      - script.execute: save_schedule
+      - logger.log:
+          format: "Dispensed %d ${CONFIG_DISPENSE_UOM} for entry %d with status %d"
+          args: [dispensed, id(active_entry), status]
+          tag: ${TAG}
+          level: INFO
+      # Fire HA event so automations / notifications can react
+      - if:
+          condition:
+            lambda: return status == ${STATUS_DISPENSED} && dispensed > 0;
+          then:
+            - if:
+                condition:
+                  lambda: return dispensed == 1;
+                then:
+                  - homeassistant.event:
+                      event: esphome.feeder_food_dispensed
+                      data:
+                        message: "${friendly_name} dispensed 1 scoop of food."
+                        scoops: "1"
+                else:
+                  - homeassistant.event:
+                      event: esphome.feeder_food_dispensed
+                      data:
+                        message: !lambda |-
+                          return "${friendly_name} dispensed " + to_string(dispensed) + " scoops of food.";
+                        scoops: !lambda return to_string(dispensed);
+      - if:
+          condition:
+            lambda: return status == ${STATUS_FAILED};
+          then:
+            - homeassistant.event:
+                event: esphome.feeder_jam
+                data:
+                  device: "${name}"
+                  scoops_served: !lambda return to_string(dispensed);
+                  scoops_requested: !lambda return to_string(id(max_scoops));
+                  message: !lambda |-
+                    return "${friendly_name}: motor timeout, served " + to_string(dispensed) + " of " + to_string(id(max_scoops)) + " scoops. Check for a jam.";
+
+  # update_schedule_status ────────────────────────────────────────────────────
+  #
+  # Updates the status field (index 3) of active_entry in the schedule map and
+  # refreshes schedule_text_sensor. Skips manual dispenses (MANUAL_DISPENSE_ID)
+  # since they are not stored in the schedule map, and warns if any other ID
+  # is missing.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: update_schedule_status
+    parameters:
+      status: int
+    then:
+      - if:
+          condition:
+            lambda: return id(schedule).find(id(active_entry)) != id(schedule).end();
+          then:
+            - logger.log:
+                format: "Updating schedule status for entry %d to %d"
+                args: [id(active_entry), status]
+                tag: ${TAG}
+                level: INFO
+            - lambda: id(schedule)[id(active_entry)][3] = status;
+            - component.update: schedule_text_sensor
+          else:
+            - if:
+                condition:
+                  lambda: return id(active_entry) != ${MANUAL_DISPENSE_ID};
+                then:
+                  - logger.log:
+                      format: "Entry %d not found in schedule"
+                      args: [id(active_entry)]
+                      tag: ${TAG}
+                      level: WARN
+
+  # check_schedule ────────────────────────────────────────────────────────────
+  #
+  # Runs once per minute via ha_time (on_time, seconds: 0). Iterates through
+  # the schedule map and triggers start_dispense for the first entry matching
+  # the current hour and minute.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: check_schedule
+    then:
+      - lambda: |-
+          ESP_LOGV("${TAG}", "Checking schedule");
+          auto now = id(ha_time).now();
+          for (auto &entry : id(schedule)) {
+            if (now.hour == entry.second[0] && now.minute == entry.second[1]) {
+              ESP_LOGI("${TAG}", "Dispensing %d ${CONFIG_DISPENSE_UOM} for entry %d", entry.second[2], entry.first);
+              id(start_dispense).execute(entry.first, entry.second[2]);
+              return;
+            }
+          }
+          ESP_LOGV("${TAG}", "No scheduled dispense found at %02d:%02d", now.hour, now.minute);
+
+  # reset_day ─────────────────────────────────────────────────────────────────
+  #
+  # Runs at midnight (or on time sync after a missed midnight rollover). Resets
+  # every schedule entry back to STATUS_PENDING, zeroes amount_dispensed_today,
+  # updates the UI sensors, and persists the reset schedule to flash.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: reset_day
+    then:
+      - logger.log:
+          format: "Resetting daily statistics"
+          tag: ${TAG}
+          level: INFO
+      - lambda: |-
+          for (auto &entry : id(schedule)) {
+            entry.second[3] = ${STATUS_PENDING};
+          }
+      - component.update: schedule_text_sensor
+      - globals.set:
+          id: amount_dispensed_today
+          value: "0"
+      - component.update: amount_dispensed_today_sensor
+      - script.execute: save_schedule
+
+  # save_schedule ─────────────────────────────────────────────────────────────
+  #
+  # Serializes the schedule map (MAX_ENTRIES slots) into NVS-backed
+  # schedule_storage (5 ints per slot: id, hour, minute, amount, status). Empty
+  # slots are filled with 255 sentinels so restore_schedule skips them on boot.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: save_schedule
+    then:
+      - logger.log:
+          format: "Saving schedule to flash storage"
+          tag: ${TAG}
+          level: DEBUG
+      - lambda: |-
+          for (int i = 0; i < ${MAX_ENTRIES}; i++) {
+            int offset = i * 5;
+            auto it = id(schedule).find(i);
+            if (it == id(schedule).end()) {
+              id(schedule_storage)[offset + 0] = i;
+              id(schedule_storage)[offset + 1] = 255;
+              id(schedule_storage)[offset + 2] = 255;
+              id(schedule_storage)[offset + 3] = 255;
+              id(schedule_storage)[offset + 4] = 255;
+            } else {
+              id(schedule_storage)[offset + 0] = it->first;
+              id(schedule_storage)[offset + 1] = it->second[0];
+              id(schedule_storage)[offset + 2] = it->second[1];
+              id(schedule_storage)[offset + 3] = it->second[2];
+              id(schedule_storage)[offset + 4] = it->second[3];
+            }
+          }
+
+  # restore_schedule ──────────────────────────────────────────────────────────
+  #
+  # Runs on boot to rebuild the in-memory schedule map from schedule_storage.
+  # Validates each slot's ID and dispense amount against configured min/max
+  # bounds, skipping uninitialized or empty (255) slots.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: restore_schedule
+    then:
+      - logger.log:
+          format: "Loading schedule from flash storage"
+          tag: ${TAG}
+          level: DEBUG
+      - lambda: |-
+          id(schedule).clear();
+          for (int i = 0; i < ${MAX_ENTRIES}; i++) {
+            int offset = i * 5;
+            if (id(schedule_storage)[offset + 0] != i
+             || id(schedule_storage)[offset + 3] < ${CONFIG_DISPENSE_MIN_AMOUNT}
+             || id(schedule_storage)[offset + 3] > ${CONFIG_DISPENSE_MAX_AMOUNT}
+            ) {
+              continue;
+            }
+
+            id(schedule)[id(schedule_storage)[offset + 0]] = {
+              id(schedule_storage)[offset + 1],
+              id(schedule_storage)[offset + 2],
+              id(schedule_storage)[offset + 3],
+              id(schedule_storage)[offset + 4]
+            };
+          }
+      - component.update: schedule_text_sensor
+
+  # HA event helpers
+  - id: dispatch_feeder_food_low_event
+    parameters:
+      event_message: string
+    then:
+      - homeassistant.event:
+          event: esphome.feeder_food_low
+          data:
+            message: !lambda return event_message;
+
+  # ── Food-level heuristic ───────────────────────────────────────────────────
+  # Low-food alerts use rtttl.play directly (bypassing mute) because running
+  # out of food is a critical condition the user must notice.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: check_food_level
+    parameters:
+      food_dispensed: bool
+      play_sound: bool
+      send_event: bool
+    then:
+      - lambda: |-
+          float avg = id(last_food_scoops_count) > 0
+            ? (float) id(last_food_sensor_count) / id(last_food_scoops_count)
+            : 0.0f;
+          float threshold = id(low_food_threshold).state;
+          if (id(last_food_scoops_count) > 0 && avg < threshold) {
+            id(feeder_state).publish_state("Food level is low");
+            ESP_LOGW("main", "Food level is low (pulses=%d, scoops=%d, avg=%.1f < threshold=%.0f)",
+                     id(last_food_sensor_count), id(last_food_scoops_count), avg, threshold);
+          } else if (food_dispensed) {
+            id(feeder_state).publish_state("Food dispensed");
+            ESP_LOGI("main", "Food dispensed (pulses=%d, scoops=%d, avg=%.1f >= threshold=%.0f)",
+                     id(last_food_sensor_count), id(last_food_scoops_count), avg, threshold);
+            id(play_rtttl)->execute("one_short:d=4,o=5,b=100:16e6");
+          }
+      - if:
+          condition:
+            lambda: |-
+              return id(last_food_scoops_count) > 0
+                && ((float) id(last_food_sensor_count) / id(last_food_scoops_count)) < id(low_food_threshold).state;
+          then:
+            - if:
+                condition:
+                  lambda: return play_sound;
+                then:
+                  # Always audible — bypasses mute switch
+                  - rtttl.play: ${ERROR_SOUND}
+            - if:
+                condition:
+                  lambda: return send_event;
+                then:
+                  - if:
+                      condition:
+                        lambda: return id(last_food_sensor_count) == 0;
+                      then:
+                        - homeassistant.event:
+                            event: esphome.feeder_food_low
+                            data:
+                              message: "${friendly_name} dispensed NO food. Hopper is empty!"
+                              level: "critical"
+                      else:
+                        - homeassistant.event:
+                            event: esphome.feeder_food_low
+                            data:
+                              message: "${friendly_name} food level is low. Check the hopper."
+                              level: "warning"
+
+  - id: clear_status
+    then:
+      - rtttl.play: ${CLEAR_SOUND}
+      - lambda: |-
+          id(last_food_sensor_count) = 0;
+          id(last_food_scoops_count) = 0;
+          id(feeder_state).publish_state("Normal");
+      - component.update: dispensed_food_quantity
+      - component.update: dispensed_food_scoops
+
+  # clear_status_manual_feed ──────────────────────────────────────────────────
+  #
+  # Handles physical button presses (GPIO34). When feeder_state shows "Food
+  # level is low", a press acknowledges and clears the alert via clear_status;
+  # otherwise it starts a manual dispense using manual_dispense_amount_number.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: clear_status_manual_feed
+    mode: single
+    then:
+      - if:
+          condition:
+            text_sensor.state:
+              id: feeder_state
+              state: Food level is low
+          then:
+            - script.execute: clear_status
+          else:
+            - script.execute:
+                id: start_dispense
+                entry_id: ${MANUAL_DISPENSE_ID}
+                amount: !lambda return (int) id(manual_dispense_amount_number).state;
+
+###############################################################################
+# Binary sensors (PetKit hardware)
+###############################################################################
+binary_sensor:
+  # Physical button on the feeder
+  - id: manual_feed_button
+    internal: true
+    platform: gpio
+    pin:
+      number: GPIO34
+      inverted: true
+    on_press:
+      then:
+        # If food level is low, reset. If food level is normal, feed
+        - script.execute:
+            id: clear_status_manual_feed
+
+  # motor_sensor ──────────────────────────────────────────────────────────────
+  #
+  # Hall-effect sensor (GPIO27) counting motor rotations (1 pulse = 1 scoop).
+  # Debounced (30 ms) and ignores pulses within 1,000 ms of motor start or
+  # last scoop to filter power-up transients and resting disk slits. Once
+  # max_scoops is reached, turns off feed_forward, saves food-sensor totals,
+  # and triggers end_dispense and check_food_level.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: motor_sensor
+    internal: true
+    platform: gpio
+    pin:
+      number: GPIO27
+      inverted: true
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      then:
+        - lambda: |-
+            uint32_t delta = millis() - id(motor_start_millis);
+            if (delta > 1000) {
+              id(motor_start_millis) = millis();
+              id(scoops_count) += 1;
+              id(jam_attempt) = 0;
+              id(motor_protection).stop();
+              ESP_LOGI("motor_sensor", "Scoop %d/%d detected after %lu ms",
+                       id(scoops_count), id(max_scoops), (unsigned long) delta);
+              if (id(scoops_count) >= id(max_scoops)) {
+                id(feed_sensor).update();
+                if (!std::isnan(id(feed_sensor_total).state)) {
+                  id(food_sensor_count) = (int) id(feed_sensor_total).state;
+                }
+                id(feed_forward).turn_off();
+                id(last_food_sensor_count) = id(food_sensor_count);
+                id(last_food_scoops_count) = id(scoops_count);
+                id(dispensed_food_quantity).update();
+                id(dispensed_food_scoops).update();
+                // Complete the dispense cycle with success status
+                id(end_dispense)->execute(id(scoops_count), ${STATUS_DISPENSED});
+                id(check_food_level)->execute(
+                  /* food_dispensed = */ true,
+                  /* play_sound = */ true,
+                  /* send_event = */ true);
+              } else {
+                // Restart motor protection timer for the next scoop
+                id(motor_protection)->execute();
+              }
+            } else {
+              // Spurious pulse from sensor power-up or disk slit at motor start — ignore
+              ESP_LOGD("motor_sensor", "Ignoring motor sensor pulse after %lu ms", (unsigned long) delta);
+            }
+    on_release:
+      then:
+        - lambda: |-
+            if (id(feed_forward).state) {
+              ESP_LOGD("motor_sensor", "Motor sensor released after %lu ms",
+                       (unsigned long) (millis() - id(motor_start_millis)));
+            }
+
+  # Power source detect: LOW when plugged into DC/AC, HIGH on battery
+  - platform: gpio
+    id: ac_power
+    name: "AC Power"
+    device_class: power
+    pin:
+      number: GPIO21
+      inverted: true
+    filters:
+      - delayed_on_off: 100ms
+
+###############################################################################
+# Switches (PetKit motor control)
+###############################################################################
+switch:
+  - id: enable_sensors
+    internal: true
+    platform: gpio
+    pin:
+      number: GPIO33
+    restore_mode: ALWAYS_ON
+    disabled_by_default: true
+
+  - id: enable_feeder_motor
+    internal: true
+    platform: gpio
+    pin:
+      number: GPIO19
+    restore_mode: ALWAYS_OFF
+    disabled_by_default: true
+
+  # feed_forward ──────────────────────────────────────────────────────────────
+  #
+  # Drives the feeder motor forward (GPIO18), interlocked with feed_reverse.
+  # Turning on enables the optical/hall sensors (GPIO33), resets
+  # motor_start_millis, starts the motor_protection watchdog, powers the motor
+  # (GPIO19), and updates the status/LED. Turning off reverses those steps.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: feed_forward
+    internal: true
+    interlock: &interlock_group [feed_forward, feed_reverse]
+    interlock_wait_time: ${UNJAM_DEAD_TIME}
+    platform: gpio
+    pin:
+      number: GPIO18
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      then:
+        - switch.turn_on: enable_sensors
+        - lambda: |-
+            id(motor_start_millis) = millis();
+        - script.execute: motor_protection
+        - switch.turn_on: enable_feeder_motor
+        - text_sensor.template.publish:
+            id: feeder_state
+            state: "Dispensing"
+        - light.turn_on:
+            id: led
+            effect: slow_glow
+    on_turn_off:
+      then:
+        - script.stop: motor_protection
+        - switch.turn_off: enable_feeder_motor
+        - switch.turn_off: enable_sensors
+        - if:
+            condition:
+              api.connected:
+            then:
+              - light.turn_on:
+                  id: led
+                  effect: None
+            else:
+              - light.turn_on:
+                  id: led
+                  effect: fast_blink
+
+  - id: feed_reverse
+    internal: true
+    interlock: *interlock_group
+    interlock_wait_time: ${UNJAM_DEAD_TIME}
+    platform: gpio
+    pin:
+      number: GPIO17
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - switch.turn_on: enable_feeder_motor
+    on_turn_off:
+      - switch.turn_off: enable_feeder_motor
+
+  - id: mute_sounds
+    name: Mute sounds
+    icon: mdi:volume-off
+    optimistic: true
+    platform: template
+
+###############################################################################
+# Text sensors
+###############################################################################
+text_sensor:
+  # PetKit feeder state
+  - platform: template
+    name: "State"
+    id: feeder_state
+    entity_category: diagnostic
+
+  # Schedule (consumed by the dispenser-schedule-card)
+  # Format: "id,hour,minute,amount,status id,hour,minute,amount,status ..."
+  - platform: template
+    id: schedule_text_sensor
+    name: "Schedule"
+    lambda: |-
+      std::string schedule_str;
+      for (auto &entry : id(schedule)) {
+        schedule_str += str_sprintf("%d,%d,%d,%d,%d ",
+                                    entry.first,
+                                    entry.second[0],
+                                    entry.second[1],
+                                    entry.second[2],
+                                    entry.second[3]);
+      }
+      if (!schedule_str.empty()) {
+        schedule_str.pop_back();  // Remove trailing space
+      }
+      return schedule_str;
+
+  - platform: debug
+    reset_reason:
+      id: reboot_reason
+      name: "Reboot Reason"
+      entity_category: diagnostic
+      on_value:
+        then:
+          - lambda: |-
+              if (!id(feeder_state).has_state() && !x.empty()) {
+                id(feeder_state).publish_state(x);
+              }
+###############################################################################
+# Sensors
+###############################################################################
+sensor:
+  - platform: wifi_signal
+    name: "Signal"
+    update_interval: 60s
+
+  # feed_sensor ───────────────────────────────────────────────────────────────
+  #
+  # Hardware PCNT pulse counter on the chute optical sensor (GPIO14). Counts
+  # rising edges in hardware so brief kibble pulses (<16 ms) are never missed
+  # between loop() ticks. Reset to 0 in actuate_feeder and flushed on scoop
+  # completion to feed check_food_level.
+  # ───────────────────────────────────────────────────────────────────────────
+  - platform: pulse_counter
+    id: feed_sensor
+    internal: true
+    pin: GPIO14
+    count_mode:
+      rising_edge: INCREMENT
+      falling_edge: DISABLE
+    update_interval: 1s
+    total:
+      id: feed_sensor_total
+      internal: true
+      on_value:
+        then:
+          - lambda: |-
+              if (id(feed_forward).state && !std::isnan(x) && (int) x != id(food_sensor_count)) {
+                id(food_sensor_count) = (int) x;
+                ESP_LOGD("feed_sensor", "GPIO14 pulse total=%d (%lu ms since motor start)",
+                         id(food_sensor_count),
+                         (unsigned long) (millis() - id(motor_start_millis)));
+              }
+
+  - platform: template
+    id: dispensed_food_quantity
+    name: "Dispensed food quantity"
+    icon: mdi:cup
+    entity_category: diagnostic
+    state_class: "measurement"
+    accuracy_decimals: 0
+    lambda: |-
+      return id(last_food_sensor_count);
+
+  - platform: template
+    id: dispensed_food_scoops
+    name: "Dispensed food scoops"
+    icon: mdi:cup
+    entity_category: diagnostic
+    state_class: "measurement"
+    accuracy_decimals: 0
+    lambda: |-
+      return id(last_food_scoops_count);
+
+  # Daily total (consumed by the dispenser-schedule-card)
+  - platform: template
+    name: "Dispensed Today"
+    id: amount_dispensed_today_sensor
+    unit_of_measurement: "${CONFIG_DISPENSE_UOM}"
+    icon: mdi:counter
+    accuracy_decimals: 0
+    lambda: |-
+      return id(amount_dispensed_today);
+
+  # Power monitoring
+  - platform: adc
+    id: dc_voltage
+    icon: mdi:current-dc
+    name: "DC Voltage"
+    pin: GPIO39
+    attenuation: auto
+    update_interval: 60s
+    device_class: voltage
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    filters:
+      - lambda: |-
+          if (x < 0.1f) return 0.0f;
+          return x * 3.118f;
+
+  # battery_voltage_raw ───────────────────────────────────────────────────────
+  #
+  # Internal ADC1 sensor polling the battery divider on GPIO36 every 60 s
+  # (x3.099 scale, clamping the <0.1 V ESP32 ADC floor to 0 V). If battery_type
+  # is "None" and voltage exceeds 5.0 V, auto-switches to "Alkaline" and fires
+  # esphome.feeder_battery_detected; otherwise refreshes the public sensors.
+  # ───────────────────────────────────────────────────────────────────────────
+  - platform: adc
+    id: battery_voltage_raw
+    internal: true
+    pin: GPIO36
+    attenuation: auto
+    update_interval: 60s
+    filters:
+      - lambda: |-
+          if (x < 0.1f) return 0.0f;
+          return x * 3.099f;
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: return id(battery_type).active_index().value_or(0) == 0 && x > 5.0f;
+            then:
+              - logger.log:
+                  format: "Battery detected (%.2fV) while Battery Type is None; switching to Alkaline"
+                  args: [ x ]
+                  tag: ${TAG}
+                  level: WARN
+              - select.set:
+                  id: battery_type
+                  option: "Alkaline"
+              - homeassistant.event:
+                  event: esphome.feeder_battery_detected
+                  data:
+                    device: "${name}"
+                    voltage: !lambda 'return str_sprintf("%.2f", x);'
+                    message: !lambda |-
+                      return str_sprintf("${friendly_name}: battery detected (%.2fV) while Battery Type was None. Switched to Alkaline — update Battery Type if using NiMH or Lithium.", x);
+            else:
+              - component.update: battery_voltage
+              - component.update: battery_level
+
+  - platform: template
+    id: battery_voltage
+    icon: mdi:battery
+    name: "Battery Voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: never
+    lambda: |-
+      if (id(battery_type).active_index().value_or(0) == 0) return NAN;
+      return id(battery_voltage_raw).state;
+
+  # battery_level ─────────────────────────────────────────────────────────────
+  #
+  # Converts battery_voltage_raw into an estimated percentage (0-100%) for a
+  # 5xAAA pack using piecewise linear discharge curves for NiMH (5.00-6.65 V),
+  # Alkaline (5.00-7.75 V), or Lithium (5.50-8.25 V). Returns NAN (Unknown)
+  # when battery_type is set to "None".
+  # ───────────────────────────────────────────────────────────────────────────
+  - platform: template
+    id: battery_level
+    name: "Battery Level"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+    lambda: |-
+      size_t idx = id(battery_type).active_index().value_or(0);
+      if (idx == 0) return NAN;
+
+      float v = id(battery_voltage_raw).state;
+      if (std::isnan(v)) return NAN;
+
+      struct Point { float v; float pct; };
+      static const Point nimh[] = {
+        {5.00f, 0.0f}, {5.50f, 10.0f}, {5.90f, 20.0f},
+        {6.15f, 50.0f}, {6.35f, 75.0f}, {6.65f, 100.0f}
+      };
+      static const Point alkaline[] = {
+        {5.00f, 0.0f}, {5.50f, 10.0f}, {6.00f, 25.0f},
+        {6.50f, 50.0f}, {7.00f, 75.0f}, {7.75f, 100.0f}
+      };
+      static const Point lithium[] = {
+        {5.50f, 0.0f}, {6.75f, 10.0f}, {7.20f, 25.0f},
+        {7.40f, 50.0f}, {7.60f, 75.0f}, {8.25f, 100.0f}
+      };
+
+      const Point *pts = (idx == 2) ? alkaline : (idx == 3) ? lithium : nimh;
+
+      if (v <= pts[0].v) return 0.0f;
+      if (v >= pts[5].v) return 100.0f;
+      for (int i = 0; i < 5; i++) {
+        if (v <= pts[i + 1].v) {
+          float t = (v - pts[i].v) / (pts[i + 1].v - pts[i].v);
+          return pts[i].pct + t * (pts[i + 1].pct - pts[i].pct);
+        }
+      }
+      return 100.0f;
+
+###############################################################################
+# Numbers (user-configurable values)
+###############################################################################
+number:
+  - platform: template
+    name: "Manual Dispense Amount"
+    id: manual_dispense_amount_number
+    icon: mdi:cup
+    min_value: ${CONFIG_DISPENSE_MIN_AMOUNT}
+    max_value: ${CONFIG_DISPENSE_MAX_AMOUNT}
+    step: ${CONFIG_DISPENSE_AMOUNT_STEP}
+    lambda: return id(manual_dispense_amount);
+    unit_of_measurement: "${CONFIG_DISPENSE_UOM}"
+    set_action:
+      globals.set:
+        id: manual_dispense_amount
+        value: !lambda return x;
+
+  - platform: template
+    id: low_food_threshold
+    name: "Low food threshold"
+    icon: mdi:cup-outline
+    entity_category: config
+    min_value: 1
+    max_value: 10
+    initial_value: 3
+    optimistic: true
+    step: 1
+    restore_value: true
+    mode: slider
+
+###############################################################################
+# Selects (user-configurable options)
+###############################################################################
+select:
+  - platform: template
+    id: battery_type
+    name: "Battery Type"
+    icon: mdi:battery-unknown
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_option: "None"
+    options:
+      - "None"
+      - "NiMH"
+      - "Alkaline"
+      - "Lithium"
+    on_value:
+      then:
+        - component.update: battery_voltage
+        - component.update: battery_level
+
+###############################################################################
+# Buttons
+###############################################################################
+button:
+  # Manual dispense (from HA dashboard)
+  - name: "Dispense food"
+    id: dispense_food
+    icon: mdi:food-turkey
+    platform: template
+    on_press:
+      - script.execute:
+          id: start_dispense
+          entry_id: ${MANUAL_DISPENSE_ID}
+          amount: !lambda return id(manual_dispense_amount);
+
+  - name: "Clear status"
+    id: Clear_status_button
+    icon: mdi:notification-clear-all
+    platform: template
+    on_press:
+      then:
+        - script.execute: clear_status
+
+  - platform: restart
+    name: "Restart"
+    disabled_by_default: true
