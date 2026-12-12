@@ -319,7 +319,18 @@ actions:
 
 You do this at your own risk. Opening and flashing the feeder voids the
 warranty and can damage it. Petkit is a trademark of its owner; this project is
-not affiliated with Petkit.
+not affiliated with Petkit or ESPHome.
+
+### Artificial Intelligence Disclosure Statement:
+- **Artificial Intelligence Tool**: Google Gemini Neon High, used Oct-Dec
+  2026.
+- **Methodology**: AI was given access to ESPHome documentation, previous
+  work by n6ham, and discussions in Reddit (see [Credits and Sources](#credits-and-sources)).
+- **Data Analysis**: No AI was used during hardware reverse engineering,
+  but was used to calculate the battery ADC ratios to match battery and
+  DC voltages.
+- **Writing—Review & Editing**: This README was prepared by AI to
+  summarize how this ESPHome configuration file works.
 
 ## License
 
