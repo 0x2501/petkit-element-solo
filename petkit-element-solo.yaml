@@ -1,0 +1,49 @@
+###############################################################################
+# PetKit Fresh Element Solo — User Configuration
+#
+# Copy this file into your ESPHome configuration directory, customize the
+# substitutions, API encryption key, and Wi-Fi credentials below, and flash.
+# ESPHome will automatically fetch the core firmware package from GitHub.
+#
+# Documentation: https://github.com/0x2501/petkit-element-solo
+###############################################################################
+
+substitutions:
+  name: fresh-element-solo
+  friendly_name: "Petkit Fresh Element Solo"
+  device_description: "Petkit Fresh Element Solo Pet Feeder"
+  log_level: INFO
+
+  # Dispenser Schedule Card configuration
+  CONFIG_TIMEZONE: "America/Los_Angeles" # IANA timezone (e.g. Europe/London)
+  CONFIG_DISPENSE_UOM: "scoops" # Unit shown in the schedule card
+  CONFIG_DISPENSE_MIN_AMOUNT: "1" # Minimum scoops per feeding
+  CONFIG_DISPENSE_MAX_AMOUNT: "6" # Maximum scoops per feeding
+  CONFIG_DISPENSE_AMOUNT_STEP: "1" # Step size for the amount slider
+
+  # Optional overrides (uncomment to customize package defaults)
+  # MOTOR_PROTECTION_TIMEOUT: "10s"
+  # UNJAM_ATTEMPTS: "2"
+  # UNJAM_REVERSE_TIME: "1s"
+  # UNJAM_DEAD_TIME: "300ms"
+  # STARTUP_SOUND: "scale_up:d=32,o=5,b=100:c,c#,d#,e,f#,g#,a#,b"
+  # ERROR_SOUND: "siren:d=8,o=5,b=100:d,e,d,e,d,e,d,e"
+  # FEED_SOUND: "feed1:d=4,o=5,b=140:8c,8e,8g,4c6"
+  # CLEAR_SOUND: "scale:o=5,d=32,b=160,b=160:c,d,e,f,g,a,b,c6,b,a,g,f,e,d,c"
+
+packages:
+  petkit_element_solo:
+    url: https://github.com/0x2501/petkit-element-solo
+    ref: main
+    files: [packages/petkit-element-solo.yaml]
+    refresh: 1d
+
+api:
+  encryption:
+    key: !secret fresh_element_solo__encryption_key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Optional: set a static IP or mDNS hostname for OTA/logs
+  # use_address: 192.168.x.x
