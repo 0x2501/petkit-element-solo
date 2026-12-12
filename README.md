@@ -81,7 +81,7 @@ settings, while ESPHome automatically pulls the core firmware from
 [`packages/petkit-element-solo.yaml`](packages/petkit-element-solo.yaml).
 
 Secrets like Wi-Fi credentials should be stored in a `secrets.yaml` file
-in your ESPHome config directory, or if you are using ESPHome Builder, they can be stored in https://${ESPHOME_URL}/secrets. You can easily generate a new encryption key by accessing [ESPHome API Documentation](https://esphome.io/components/api/#configuration-variables), or by using the ESPHome API Component in ESPHome Builder.
+in your ESPHome config directory, or be handled by ESPHome Builder. You can easily generate a new encryption key by accessing [ESPHome API Documentation](https://esphome.io/components/api/#configuration-variables), or by using the ESPHome API Component in ESPHome Builder.
 
 Copy [`petkit-element-solo.yaml`](petkit-element-solo.yaml) into your ESPHome
 config directory (or paste the configuration below into a new device in the
