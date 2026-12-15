@@ -34,11 +34,23 @@ The feeder is powered by any **5 V DC** barrel power supply and supports
   hopper is low or empty.
 - **Smart physical button:** Pressing the side button clears an active
   `"Food level is low"` alert; otherwise it triggers a manual dispense using
-  the configured `Manual Dispense Amount`.
+  the configured `Manual Dispense Amount`. On battery power (or waking from
+  deep sleep), a **short press** feeds normally, while a **1 s long press**
+  polls `GPIO21` to check DC power without dispensing—disabling deep sleep and
+  playing `POWER_SOUND` if DC is back, or keeping deep sleep and playing
+  `LOW_BATTERY_SOUND` if still on battery.
 - **Power & battery monitoring:** Detects AC/DC vs. battery power, measures DC
   input voltage and battery pack voltage, and estimates battery percentage for
   5xAAA **NiMH**, **Alkaline**, or **Lithium (Li-FeS2)** packs—or **`None`**
   for AC-only setups.
+- **Battery-saving deep sleep:** After `5min` on battery power (`GPIO21` HIGH),
+  enters ESP32 deep sleep to conserve the 5xAAA backup pack. Wakes quietly
+  (no startup chime or blinking LED) for scheduled feedings, immediately on a
+  physical button press (`GPIO34`), or every `10 min` to check Wi-Fi/Home
+  Assistant (waiting up to `20s` for Wi-Fi, then refreshing sensors, firing
+  `esphome.feeder_battery_checkin`, syncing the RTC, and staying awake `10s`
+  after HA connects). Automatically stays awake once DC power (`GPIO21` LOW)
+  is detected on wake, and never sleeps during a dispense or OTA update.
 - **Automatic battery detection:** If `Battery Type` is set to `"None"` and
   batteries are later installed, the firmware automatically switches
   `Battery Type` to `"Alkaline"`, enables voltage/percentage reporting, and
@@ -143,7 +155,13 @@ Any substitution defined in your device YAML overrides the defaults in
 | `CONFIG_DISPENSE_AMOUNT_STEP` | `"1"` | Step size for the dispense amount slider |
 | `MOTOR_PROTECTION_TIMEOUT` | `"10s"` | Optional override: seconds per scoop before unjam |
 | `UNJAM_ATTEMPTS` | `"2"` | Optional override: reverse-unjam retries before jam |
-| `STARTUP_SOUND` / `ERROR_SOUND` / `FEED_SOUND` / `CLEAR_SOUND` | RTTTL strings | Optional overrides: customizable buzzer melodies |
+| `STARTUP_SOUND` / `ERROR_SOUND` / `FEED_SOUND` / `CLEAR_SOUND` / `POWER_SOUND` / `LOW_BATTERY_SOUND` | RTTTL strings | Optional overrides: customizable buzzer melodies |
+| `BATTERY_SLEEP_GRACE_PERIOD` | `"5min"` | Optional override: delay after losing DC power before entering deep sleep |
+| `BATTERY_CHECKIN_INTERVAL` | `"600"` | Optional override: max seconds between periodic Wi-Fi/HA battery wakes |
+| `BATTERY_WIFI_TIMEOUT` | `"20s"` | Optional override: max time to wait for Wi-Fi on a deep-sleep wake |
+| `BATTERY_HA_CHECKIN_DURATION` | `"10s"` | Optional override: time to stay connected to HA after check-in before sleeping |
+| `BATTERY_SCHEDULE_WAKE_LEAD` | `"15"` | Optional override: seconds before a scheduled feeding to wake from deep sleep |
+| `BATTERY_BUTTON_LONG_PRESS_TIME` | `"1s"` | Optional override: hold duration on battery to check DC power instead of feeding |
 
 ### 3. Flash & Run the Setup Wizard
 
@@ -244,6 +262,7 @@ display:
 | `esphome.feeder_jam` | `device`, `scoops_served`, `scoops_requested`, `message` | Motor timed out after all unjam attempts |
 | `esphome.feeder_food_low` | `message`, `level` (`warning` / `critical`) | Pulses/scoop fell below `Low food threshold` (`critical` if 0 pulses) |
 | `esphome.feeder_battery_detected` | `device`, `voltage`, `message` | Batteries (`> 5.0 V`) detected while `Battery Type` was `None` |
+| `esphome.feeder_battery_checkin` | `device`, `wakeup_cause`, `battery_voltage`, `battery_level`, `message` | Feeder woke from battery deep sleep and connected to Home Assistant |
 
 #### Sample Notification Automation
 
@@ -299,6 +318,14 @@ actions:
   power does *not* reboot it). Because schedules are stored in NVS flash and
   time is restored from the PCF8563 RTC on boot, scheduled feedings continue
   reliably after a power outage.
+- **Deep sleep & `GPIO21` hardware constraint:** On the ESP32-WROOM-32D,
+  `GPIO21` (`DC Power`) is not an RTC GPIO and cannot directly wake the chip
+  from deep sleep. Instead, `GPIO34` (`Manual Feed Button`, `RTC_GPIO4`) provides
+  instant `ext0` hardware wake, while DC power restoration (`GPIO21` returning
+  LOW) is detected automatically on the next periodic 10-minute wake or
+  scheduled feeding wake—or immediately by **holding the physical button for
+  1 s** (plays `POWER_SOUND` and resumes always-on operation if DC is back, or
+  plays `LOW_BATTERY_SOUND` and stays in battery deep-sleep mode if not).
 - **ADC calibration & floor clamping:** Both `GPIO36` (x3.099) and `GPIO39`
   (x3.118) clamp readings below `0.1 V` to `0.00 V` to suppress the ESP32 ADC's
   `~0.075 V` zero-volt floor. To calibrate these to your specific hardware,

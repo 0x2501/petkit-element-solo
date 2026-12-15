@@ -87,10 +87,20 @@ substitutions:
   UNJAM_DEAD_TIME: "300ms"
 
   # Sounds
-  STARTUP_SOUND: "scale_up:d=32,o=5,b=100:c,c#,d#,e,f#,g#,a#,b"
-  ERROR_SOUND: "siren:d=8,o=5,b=100:d,e,d,e,d,e,d,e"
-  FEED_SOUND: "feed1:d=4,o=5,b=140:8c,8e,8g,4c6"
-  CLEAR_SOUND: "scale:o=5,d=32,b=160,b=160:c,d,e,f,g,a,b,c6,b,a,g,f,e,d,c"
+  STARTUP_SOUND: "startup:d=32,o=5,b=100:c,c#,d#,e,f#,g#,a#,b"
+  ERROR_SOUND: "error:d=8,o=5,b=100:d,e,d,e,d,e,d,e"
+  FEED_SOUND: "feed:d=4,o=5,b=140:8c,8e,8g,4c6"
+  CLEAR_SOUND: "clear:o=5,d=32,b=160,b=160:c,d,e,f,g,a,b,c6,b,a,g,f,e,d,c"
+  POWER_SOUND: "power:d=4,o=5,b=140:16e,16g,16a,16c"
+  LOW_BATTERY_SOUND: "low_battery:d=8,o=5,b=100:f,8p,f"
+
+  # Battery deep sleep
+  BATTERY_SLEEP_GRACE_PERIOD: "5min"    # Wait time after losing DC power before sleeping
+  BATTERY_CHECKIN_INTERVAL: "600"       # Max seconds between periodic Wi-Fi/HA wakes (10 min)
+  BATTERY_WIFI_TIMEOUT: "20s"           # Max time to wait for Wi-Fi on a deep-sleep wake
+  BATTERY_HA_CHECKIN_DURATION: "10s"    # Time to stay connected to HA after check-in before sleeping
+  BATTERY_SCHEDULE_WAKE_LEAD: "15"      # Seconds before scheduled feeding to wake from deep sleep
+  BATTERY_BUTTON_LONG_PRESS_TIME: "1s"  # Hold duration on battery to check DC power instead of feeding
 
 esphome:
   name: "${name}"
@@ -112,13 +122,180 @@ esphome:
           } else {
             ESP_LOGW("rtc", "PCF8563 did not provide a valid time");
           }
-      - rtttl.play: ${STARTUP_SOUND}
-      - light.turn_on:
-          id: led
-          effect: fast_blink
       - script.execute: restore_schedule
+      - script.execute: check_day_rollover
+      # Wait for dc_power's 100 ms debounce filter to publish its initial state
+      - wait_until:
+          condition:
+            lambda: return id(dc_power).has_state();
+          timeout: 500ms
+      # Restore initial feeder_state (preserve low-food alert across deep sleep
+      # so a manual button wake properly acknowledges and clears it)
       - lambda: |-
-          id(feeder_state).publish_state("Waiting to dispense");
+          float avg = id(last_food_scoops_count) > 0
+            ? (float) id(last_food_sensor_count) / id(last_food_scoops_count)
+            : 0.0f;
+          if (id(last_food_scoops_count) > 0 && avg < id(low_food_threshold).state) {
+            id(feeder_state).publish_state("Food level is low");
+          } else {
+            id(feeder_state).publish_state("Waiting to dispense");
+          }
+      # If woken by the physical manual feed button (GPIO34), distinguish a
+      # short press (manual feed) from a 1 s long press (poll GPIO21 to check
+      # whether DC power has been restored).
+      - if:
+          condition:
+            lambda: return esphome::deep_sleep::get_wakeup_cause() == esphome::deep_sleep::WAKEUP_CAUSE_GPIO;
+          then:
+            - globals.set:
+                id: suppress_initial_button_press
+                value: 'true'
+            # Returns immediately if a quick tap was already released during boot
+            - wait_until:
+                condition:
+                  binary_sensor.is_off: manual_feed_button
+                timeout: ${BATTERY_BUTTON_LONG_PRESS_TIME}
+            - if:
+                condition:
+                  binary_sensor.is_on: manual_feed_button
+                then:
+                  # Long press: poll GPIO21 (dc_power)
+                  - if:
+                      condition:
+                        binary_sensor.is_on: dc_power
+                      then:
+                        - logger.log:
+                            format: "Long press on wake: DC power restored — disabling deep sleep"
+                            tag: "${TAG}"
+                            level: INFO
+                        - globals.set:
+                            id: quiet_battery_wake
+                            value: 'false'
+                        - rtttl.play: ${POWER_SOUND}
+                        - if:
+                            condition:
+                              api.connected:
+                            then:
+                              - light.turn_on:
+                                  id: led
+                                  effect: None
+                            else:
+                              - light.turn_on:
+                                  id: led
+                                  effect: fast_blink
+                      else:
+                        - logger.log:
+                            format: "Long press on wake: no DC power — keeping deep sleep enabled"
+                            tag: "${TAG}"
+                            level: INFO
+                        - globals.set:
+                            id: quiet_battery_wake
+                            value: 'true'
+                        - light.turn_off: led
+                        - rtttl.play: ${LOW_BATTERY_SOUND}
+                else:
+                  # Short press: configure LED for current power source and feed
+                  - if:
+                      condition:
+                        binary_sensor.is_off: dc_power
+                      then:
+                        - globals.set:
+                            id: quiet_battery_wake
+                            value: 'true'
+                        - light.turn_off: led
+                      else:
+                        - globals.set:
+                            id: quiet_battery_wake
+                            value: 'false'
+                        - if:
+                            condition:
+                              api.connected:
+                            then:
+                              - light.turn_on:
+                                  id: led
+                                  effect: None
+                            else:
+                              - light.turn_on:
+                                  id: led
+                                  effect: fast_blink
+                  - script.execute: clear_status_manual_feed
+          else:
+            # Non-GPIO boot (cold boot or deep-sleep timer wake): suppress
+            # startup chime and blinking LED on deep-sleep battery wakes
+            - if:
+                condition:
+                  lambda: return esphome::deep_sleep::woke_from_deep_sleep() && !id(dc_power).state;
+                then:
+                  - globals.set:
+                      id: quiet_battery_wake
+                      value: 'true'
+                  - light.turn_off: led
+                else:
+                  - globals.set:
+                      id: quiet_battery_wake
+                      value: 'false'
+                  - if:
+                      condition:
+                        lambda: return !esphome::deep_sleep::woke_from_deep_sleep();
+                      then:
+                        - rtttl.play: ${STARTUP_SOUND}
+                  - if:
+                      condition:
+                        api.connected:
+                      then:
+                        - light.turn_on:
+                            id: led
+                            effect: None
+                      else:
+                        - light.turn_on:
+                            id: led
+                            effect: fast_blink
+      # Trigger any scheduled feeding that became due during boot/wake drift
+      - script.execute: check_pending_schedule
+      - globals.set:
+          id: boot_complete
+          value: 'true'
+      # Battery deep-sleep lifecycle
+      - if:
+          condition:
+            binary_sensor.is_off: dc_power
+          then:
+            - if:
+                condition:
+                  lambda: return esphome::deep_sleep::woke_from_deep_sleep();
+                then:
+                  - logger.log:
+                      format: "Still on battery power after deep-sleep wake; starting check-in window"
+                      tag: "${TAG}"
+                      level: INFO
+                  - script.execute: battery_checkin_window
+                else:
+                  - logger.log:
+                      format: "Booted on battery power; will enter deep sleep in ${BATTERY_SLEEP_GRACE_PERIOD}"
+                      tag: "${TAG}"
+                      level: INFO
+                  - script.execute: battery_sleep_grace_timer
+          else:
+            - if:
+                condition:
+                  lambda: return esphome::deep_sleep::woke_from_deep_sleep();
+                then:
+                  - logger.log:
+                      format: "Woke from deep sleep with DC power restored; staying awake"
+                      tag: "${TAG}"
+                      level: INFO
+      # Re-enable physical button presses once the wake press is released
+      - if:
+          condition:
+            lambda: return id(suppress_initial_button_press);
+          then:
+            - wait_until:
+                condition:
+                  binary_sensor.is_off: manual_feed_button
+            - delay: 200ms
+            - globals.set:
+                id: suppress_initial_button_press
+                value: 'false'
 
 esp32:
   board: esp32dev
@@ -127,6 +304,35 @@ esp32:
     advanced:
       flash_chip: generic
       sram1_as_iram: true
+
+# Deep sleep for battery-backup operation.
+#
+# Sleep entry and dynamic timer durations are driven by scripts
+# (battery_sleep_grace_timer / battery_checkin_window -> prepare_and_enter_battery_sleep)
+# rather than a fixed run_duration, so the feeder stays awake on DC power and
+# never sleeps mid-dispense or mid-OTA.
+#
+# Hardware note: GPIO21 (DC power detect) is not an RTC GPIO on the ESP32 and
+# cannot directly wake the chip from deep sleep. DC power restoration is
+# detected on the next periodic wake (every BATTERY_CHECKIN_INTERVAL seconds),
+# scheduled feeding wake, or manual button wake (GPIO34 / RTC_GPIO4).
+deep_sleep:
+  id: deep_sleep_ctrl
+  wakeup_pin:
+    number: GPIO34
+    inverted: true
+    allow_other_uses: true
+  wakeup_pin_mode: KEEP_AWAKE
+  on_wake:
+    - lambda: |-
+        const char *reason = "unknown";
+        switch (cause) {
+          case esphome::deep_sleep::WAKEUP_CAUSE_TIMER: reason = "timer"; break;
+          case esphome::deep_sleep::WAKEUP_CAUSE_GPIO:  reason = "manual button (GPIO34)"; break;
+          case esphome::deep_sleep::WAKEUP_CAUSE_TOUCH: reason = "touch"; break;
+          default: break;
+        }
+        ESP_LOGI("${TAG}", "Woke from deep sleep (cause: %s)", reason);
 
 api:
   # Feed will keep working with no network, but expose it to HA when present.
@@ -143,9 +349,13 @@ api:
           - id: battery_type
   on_client_connected:
     then:
-      - light.turn_on:
-          id: led
-          effect: None
+      - if:
+          condition:
+            lambda: return !id(quiet_battery_wake);
+          then:
+            - light.turn_on:
+                id: led
+                effect: None
       - if:
           condition:
             lambda: |-
@@ -160,8 +370,10 @@ api:
   on_client_disconnected:
     if:
       condition:
-        not:
-          api.connected:
+        and:
+          - not:
+              api.connected:
+          - lambda: return !id(quiet_battery_wake);
       then:
         - light.turn_on:
             id: led
@@ -230,6 +442,34 @@ api:
 ota:
   - platform: esphome
     encryption:
+    on_begin:
+      then:
+        - globals.set:
+            id: ota_in_progress
+            value: 'true'
+        - script.stop: battery_sleep_grace_timer
+        - script.stop: battery_checkin_window
+        - script.stop: prepare_and_enter_battery_sleep
+    on_abort:
+      then:
+        - globals.set:
+            id: ota_in_progress
+            value: 'false'
+        - if:
+            condition:
+              binary_sensor.is_off: dc_power
+            then:
+              - script.execute: battery_sleep_grace_timer
+    on_error:
+      then:
+        - globals.set:
+            id: ota_in_progress
+            value: 'false'
+        - if:
+            condition:
+              binary_sensor.is_off: dc_power
+            then:
+              - script.execute: battery_sleep_grace_timer
 
 logger:
   level: ${log_level} # Change to DEBUG if you want to see a lot more output
@@ -299,9 +539,30 @@ globals:
     type: int
     initial_value: "0"
     restore_value: True
+  - id: last_reset_date
+    # YYYYMMDD in local timezone; tracks daily reset across reboots & deep sleep
+    type: int
+    initial_value: "0"
+    restore_value: True
 
-  # Boot logs
+  # Boot logs & deep sleep runtime state
   - id: boot_logs_replayed
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: boot_complete
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: quiet_battery_wake
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: suppress_initial_button_press
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: ota_in_progress
     type: bool
     restore_value: no
     initial_value: 'false'
@@ -330,30 +591,22 @@ time:
         # Keep the RTC in sync with HA
         - pcf8563.write_time:
             id: rtc
-        # Detect day rollover in case the device was off at midnight
-        - if:
-            condition:
-              lambda: return (id(ha_time).now().timestamp / 86400) != (id(last_dispense_timestamp) / 86400);
-            then:
-              - logger.log:
-                  format: "Detected a new day since last dispense"
-                  tag: ${TAG}
-                  level: INFO
-              - script.execute: reset_day
+        # Detect day rollover in case the device was off or asleep at midnight
+        - script.execute: check_day_rollover
     on_time:
+      # Reset daily stats at midnight (runs before check_schedule so 00:00 entries fire)
+      - hours: 0
+        minutes: 0
+        seconds: 0
+        then:
+          script.execute: reset_day
+
       # Check the schedule every minute
       - hours: "*"
         minutes: "*"
         seconds: 0
         then:
           script.execute: check_schedule
-
-      # Reset daily stats at midnight
-      - hours: 0
-        minutes: 0
-        seconds: 0
-        then:
-          script.execute: reset_day
 
       # Hourly food-level check (7 AM – 10 PM)
       - hours: 7-22
@@ -668,16 +921,19 @@ script:
   # check_schedule ────────────────────────────────────────────────────────────
   #
   # Runs once per minute via ha_time (on_time, seconds: 0). Iterates through
-  # the schedule map and triggers start_dispense for the first entry matching
-  # the current hour and minute.
+  # the schedule map and triggers start_dispense for the first pending entry
+  # matching the current hour and minute.
   # ───────────────────────────────────────────────────────────────────────────
   - id: check_schedule
     then:
       - lambda: |-
           ESP_LOGV("${TAG}", "Checking schedule");
           auto now = id(ha_time).now();
+          if (!now.is_valid()) return;
           for (auto &entry : id(schedule)) {
-            if (now.hour == entry.second[0] && now.minute == entry.second[1]) {
+            if (entry.second[3] == ${STATUS_PENDING}
+                && now.hour == entry.second[0]
+                && now.minute == entry.second[1]) {
               ESP_LOGI("${TAG}", "Dispensing %d ${CONFIG_DISPENSE_UOM} for entry %d", entry.second[2], entry.first);
               id(start_dispense).execute(entry.first, entry.second[2]);
               return;
@@ -685,11 +941,60 @@ script:
           }
           ESP_LOGV("${TAG}", "No scheduled dispense found at %02d:%02d", now.hour, now.minute);
 
+  # check_pending_schedule ────────────────────────────────────────────────────
+  #
+  # Runs on boot (including deep-sleep wakes) and before re-entering deep sleep
+  # to catch any STATUS_PENDING entry whose scheduled time just passed (within
+  # the last 2 minutes), so minor RTC wake drift never misses a feeding.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: check_pending_schedule
+    then:
+      - lambda: |-
+          auto now = id(ha_time).now();
+          if (!now.is_valid()) return;
+          int32_t now_sec = now.hour * 3600 + now.minute * 60 + now.second;
+          for (auto &entry : id(schedule)) {
+            if (entry.second[3] != ${STATUS_PENDING}) continue;
+            int32_t entry_sec = entry.second[0] * 3600 + entry.second[1] * 60;
+            int32_t age = now_sec - entry_sec;
+            if (age >= 0 && age <= 120) {
+              ESP_LOGI("${TAG}", "Dispensing due entry %d (%d ${CONFIG_DISPENSE_UOM}, %ds past %02d:%02d)",
+                       entry.first, entry.second[2], (int) age, entry.second[0], entry.second[1]);
+              id(start_dispense).execute(entry.first, entry.second[2]);
+              return;
+            }
+          }
+
+  # check_day_rollover ────────────────────────────────────────────────────────
+  #
+  # Detects if the local calendar date changed while the feeder was off or in
+  # deep sleep across midnight, and triggers reset_day.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: check_day_rollover
+    then:
+      - if:
+          condition:
+            lambda: |-
+              auto now = id(ha_time).now();
+              if (!now.is_valid()) return false;
+              int today = now.year * 10000 + now.month * 100 + now.day_of_month;
+              if (id(last_reset_date) == 0) {
+                id(last_reset_date) = today;
+                return false;
+              }
+              return id(last_reset_date) != today;
+          then:
+            - logger.log:
+                format: "Detected a new day since last reset"
+                tag: ${TAG}
+                level: INFO
+            - script.execute: reset_day
+
   # reset_day ─────────────────────────────────────────────────────────────────
   #
-  # Runs at midnight (or on time sync after a missed midnight rollover). Resets
-  # every schedule entry back to STATUS_PENDING, zeroes amount_dispensed_today,
-  # updates the UI sensors, and persists the reset schedule to flash.
+  # Runs at midnight (or on boot/time sync after a missed midnight rollover).
+  # Resets every schedule entry back to STATUS_PENDING, zeroes
+  # amount_dispensed_today, updates the UI sensors, and persists to flash.
   # ───────────────────────────────────────────────────────────────────────────
   - id: reset_day
     then:
@@ -698,6 +1003,10 @@ script:
           tag: ${TAG}
           level: INFO
       - lambda: |-
+          auto now = id(ha_time).now();
+          if (now.is_valid()) {
+            id(last_reset_date) = now.year * 10000 + now.month * 100 + now.day_of_month;
+          }
           for (auto &entry : id(schedule)) {
             entry.second[3] = ${STATUS_PENDING};
           }
@@ -870,22 +1179,278 @@ script:
                 entry_id: ${MANUAL_DISPENSE_ID}
                 amount: !lambda return (int) id(manual_dispense_amount_number).state;
 
+  # handle_battery_button_press ───────────────────────────────────────────────
+  #
+  # While awake on battery power (e.g. grace period or check-in window),
+  # distinguishes a short press (manual feed / clear alert) from a 1 s long
+  # press (poll GPIO21: disable deep sleep + POWER_SOUND if DC is back, or
+  # keep deep sleep + LOW_BATTERY_SOUND if still on battery).
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: handle_battery_button_press
+    mode: single
+    then:
+      - wait_until:
+          condition:
+            binary_sensor.is_off: manual_feed_button
+          timeout: ${BATTERY_BUTTON_LONG_PRESS_TIME}
+      - if:
+          condition:
+            binary_sensor.is_on: manual_feed_button
+          then:
+            - if:
+                condition:
+                  binary_sensor.is_on: dc_power
+                then:
+                  - logger.log:
+                      format: "Long press: DC power restored — disabling deep sleep"
+                      tag: "${TAG}"
+                      level: INFO
+                  - globals.set:
+                      id: quiet_battery_wake
+                      value: 'false'
+                  - script.stop: battery_sleep_grace_timer
+                  - script.stop: battery_checkin_window
+                  - script.stop: prepare_and_enter_battery_sleep
+                  - rtttl.play: ${POWER_SOUND}
+                  - if:
+                      condition:
+                        api.connected:
+                      then:
+                        - light.turn_on:
+                            id: led
+                            effect: None
+                      else:
+                        - light.turn_on:
+                            id: led
+                            effect: fast_blink
+                else:
+                  - logger.log:
+                      format: "Long press: no DC power — keeping deep sleep enabled"
+                      tag: "${TAG}"
+                      level: INFO
+                  - rtttl.play: ${LOW_BATTERY_SOUND}
+          else:
+            - script.execute: clear_status_manual_feed
+
+  # ── Battery deep-sleep lifecycle ───────────────────────────────────────────
+  #
+  # 1. battery_sleep_grace_timer: Waits BATTERY_SLEEP_GRACE_PERIOD (5 min)
+  #    after DC power is lost before entering deep sleep. Cancelled immediately
+  #    if DC power returns or an OTA update begins.
+  # 2. battery_checkin_window: Runs on deep-sleep wakes while still on battery.
+  #    Waits up to BATTERY_WIFI_TIMEOUT (20 s) for Wi-Fi; if Home Assistant
+  #    connects, refreshes sensors, fires esphome.feeder_battery_checkin, and
+  #    stays awake BATTERY_HA_CHECKIN_DURATION (10 s) before sleeping again.
+  # 3. prepare_and_enter_battery_sleep: Waits for any active dispense, unjam,
+  #    or imminent scheduled feeding (<= 60 s) to finish, powers down the LED
+  #    and sensor rail, and enters deep sleep for min(BATTERY_CHECKIN_INTERVAL,
+  #    seconds_until_next_feed - BATTERY_SCHEDULE_WAKE_LEAD).
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: battery_sleep_grace_timer
+    mode: restart
+    then:
+      - delay: ${BATTERY_SLEEP_GRACE_PERIOD}
+      - script.execute: prepare_and_enter_battery_sleep
+
+  - id: battery_checkin_window
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            wifi.connected:
+          timeout: ${BATTERY_WIFI_TIMEOUT}
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - logger.log:
+                format: "Wi-Fi connected on battery wake; waiting for Home Assistant API"
+                tag: "${TAG}"
+                level: INFO
+            - wait_until:
+                condition:
+                  api.connected:
+                timeout: 10s
+            - if:
+                condition:
+                  api.connected:
+                then:
+                  - component.update: dc_voltage
+                  - component.update: battery_voltage_raw
+                  - component.update: wifi_signal_sensor
+                  - component.update: schedule_text_sensor
+                  - component.update: amount_dispensed_today_sensor
+                  - delay: 500ms
+                  - homeassistant.event:
+                      event: esphome.feeder_battery_checkin
+                      data:
+                        device: "${name}"
+                        wakeup_cause: !lambda |-
+                          switch (esphome::deep_sleep::get_wakeup_cause()) {
+                            case esphome::deep_sleep::WAKEUP_CAUSE_TIMER: return "timer";
+                            case esphome::deep_sleep::WAKEUP_CAUSE_GPIO: return "button";
+                            default: return "other";
+                          }
+                        battery_voltage: !lambda |-
+                          return std::isnan(id(battery_voltage).state)
+                            ? std::string("unknown")
+                            : str_sprintf("%.2f", id(battery_voltage).state);
+                        battery_level: !lambda |-
+                          return std::isnan(id(battery_level).state)
+                            ? std::string("unknown")
+                            : str_sprintf("%.0f", id(battery_level).state);
+                        message: !lambda |-
+                          if (!std::isnan(id(battery_level).state) && !std::isnan(id(battery_voltage).state)) {
+                            return str_sprintf("${friendly_name} battery check-in: %.0f%% (%.2fV).",
+                                               id(battery_level).state, id(battery_voltage).state);
+                          }
+                          return std::string("${friendly_name} battery check-in.");
+                  - logger.log:
+                      format: "Checked in with Home Assistant; staying awake for ${BATTERY_HA_CHECKIN_DURATION}"
+                      tag: "${TAG}"
+                      level: INFO
+                  - delay: ${BATTERY_HA_CHECKIN_DURATION}
+                else:
+                  - logger.log:
+                      format: "Wi-Fi connected, but Home Assistant API unavailable; returning to deep sleep"
+                      tag: "${TAG}"
+                      level: WARN
+          else:
+            - logger.log:
+                format: "Wi-Fi unavailable after ${BATTERY_WIFI_TIMEOUT}; returning to deep sleep"
+                tag: "${TAG}"
+                level: INFO
+      - script.execute: prepare_and_enter_battery_sleep
+
+  - id: prepare_and_enter_battery_sleep
+    mode: single
+    then:
+      # Never sleep while motor is dispensing or unjamming
+      - wait_until:
+          condition:
+            and:
+              - switch.is_off: feed_forward
+              - switch.is_off: feed_reverse
+              - not:
+                  script.is_running: unjam_feeder
+      # If a scheduled feeding is imminent (<= 60 s) or just became due, stay
+      # awake until it triggers and finishes rather than sleeping briefly.
+      - while:
+          condition:
+            lambda: |-
+              if (id(dc_power).state || id(ota_in_progress)) return false;
+              auto now = id(ha_time).now();
+              if (!now.is_valid()) return false;
+              int32_t now_sec = now.hour * 3600 + now.minute * 60 + now.second;
+              for (auto &entry : id(schedule)) {
+                int32_t entry_sec = entry.second[0] * 3600 + entry.second[1] * 60;
+                int32_t delta = entry_sec - now_sec;
+                if (delta < -43200) {
+                  // Midnight wrap (e.g. now=23:59:45, entry=00:00:00)
+                  delta += 86400;
+                  if (delta >= 0 && delta <= 60) return true;
+                } else if (entry.second[3] == ${STATUS_PENDING} && delta >= -120 && delta <= 60) {
+                  return true;
+                }
+              }
+              return false;
+          then:
+            - script.execute: check_pending_schedule
+            - delay: 2s
+            - wait_until:
+                condition:
+                  and:
+                    - switch.is_off: feed_forward
+                    - switch.is_off: feed_reverse
+                    - not:
+                        script.is_running: unjam_feeder
+            - if:
+                condition:
+                  api.connected:
+                then:
+                  - delay: 3s
+      # Final guard: abort if DC power returned or an OTA started while waiting
+      - if:
+          condition:
+            lambda: return id(dc_power).state || id(ota_in_progress);
+          then:
+            - logger.log:
+                format: "Aborting deep sleep (DC power restored or OTA in progress)"
+                tag: "${TAG}"
+                level: INFO
+          else:
+            - if:
+                condition:
+                  api.connected:
+                then:
+                  - component.update: dc_voltage
+                  - component.update: battery_voltage_raw
+                  - delay: 500ms
+            - light.turn_off: led
+            - switch.turn_off: enable_sensors
+            - switch.turn_off: enable_feeder_motor
+            - deep_sleep.enter:
+                id: deep_sleep_ctrl
+                sleep_duration: !lambda |-
+                  const uint32_t max_sleep_sec = ${BATTERY_CHECKIN_INTERVAL};
+                  const uint32_t wake_lead_sec = ${BATTERY_SCHEDULE_WAKE_LEAD};
+                  const uint32_t min_sleep_sec = 5;
+                  uint32_t sleep_sec = max_sleep_sec;
+                  auto now = id(ha_time).now();
+                  if (now.is_valid()) {
+                    int32_t now_sec = now.hour * 3600 + now.minute * 60 + now.second;
+                    int32_t best_delta = max_sleep_sec + wake_lead_sec + 1;
+                    for (auto &entry : id(schedule)) {
+                      int32_t entry_sec = entry.second[0] * 3600 + entry.second[1] * 60;
+                      int32_t delta = entry_sec - now_sec;
+                      if (delta <= 0 || entry.second[3] != ${STATUS_PENDING}) {
+                        delta += 86400;
+                      }
+                      if (delta < best_delta) {
+                        best_delta = delta;
+                      }
+                    }
+                    if (best_delta <= (int32_t) (max_sleep_sec + wake_lead_sec)) {
+                      if (best_delta > (int32_t) (wake_lead_sec + min_sleep_sec)) {
+                        sleep_sec = best_delta - wake_lead_sec;
+                      } else {
+                        sleep_sec = min_sleep_sec;
+                      }
+                    }
+                    ESP_LOGI("${TAG}", "Entering deep sleep for %lu s (RTC %02d:%02d:%02d)",
+                             (unsigned long) sleep_sec, now.hour, now.minute, now.second);
+                  } else {
+                    ESP_LOGW("${TAG}", "RTC time invalid; entering deep sleep for %lu s",
+                             (unsigned long) sleep_sec);
+                  }
+                  return sleep_sec * 1000UL;
+
 ###############################################################################
 # Binary sensors (PetKit hardware)
 ###############################################################################
 binary_sensor:
-  # Physical button on the feeder
+  # Physical button on the feeder (also wakes ESP32 from deep sleep via ext0)
   - id: manual_feed_button
     internal: true
     platform: gpio
     pin:
       number: GPIO34
       inverted: true
+      allow_other_uses: true
     on_press:
       then:
-        # If food level is low, reset. If food level is normal, feed
-        - script.execute:
-            id: clear_status_manual_feed
+        - if:
+            condition:
+              lambda: return id(boot_complete) && !id(suppress_initial_button_press);
+            then:
+              - if:
+                  condition:
+                    binary_sensor.is_off: dc_power
+                  then:
+                    - script.execute: handle_battery_button_press
+                  else:
+                    # On DC power: immediately clear low-food alert or dispense
+                    - script.execute: clear_status_manual_feed
 
   # motor_sensor ──────────────────────────────────────────────────────────────
   #
@@ -946,16 +1511,55 @@ binary_sensor:
                        (unsigned long) (millis() - id(motor_start_millis)));
             }
 
-  # Power source detect: LOW when plugged into DC/AC, HIGH on battery
+  # Power source detect: LOW when plugged into DC, HIGH on battery
   - platform: gpio
-    id: ac_power
-    name: "AC Power"
+    id: dc_power
+    name: "DC Power"
     device_class: power
     pin:
       number: GPIO21
       inverted: true
     filters:
       - delayed_on_off: 100ms
+    on_press:
+      then:
+        - if:
+            condition:
+              lambda: return id(boot_complete);
+            then:
+              - logger.log:
+                  format: "DC power restored — cancelling deep sleep"
+                  tag: "${TAG}"
+                  level: INFO
+              - globals.set:
+                  id: quiet_battery_wake
+                  value: 'false'
+              - script.stop: battery_sleep_grace_timer
+              - script.stop: battery_checkin_window
+              - script.stop: prepare_and_enter_battery_sleep
+              - if:
+                  condition:
+                    api.connected:
+                  then:
+                    - light.turn_on:
+                        id: led
+                        effect: None
+                  else:
+                    - light.turn_on:
+                        id: led
+                        effect: fast_blink
+    on_release:
+      then:
+        - if:
+            condition:
+              lambda: return id(boot_complete) && !id(ota_in_progress);
+            then:
+              - logger.log:
+                  format: "DC power lost — will enter deep sleep in ${BATTERY_SLEEP_GRACE_PERIOD}"
+                  tag: "${TAG}"
+                  level: WARN
+              - script.stop: battery_checkin_window
+              - script.execute: battery_sleep_grace_timer
 
 ###############################################################################
 # Switches (PetKit motor control)
@@ -1012,15 +1616,21 @@ switch:
         - switch.turn_off: enable_sensors
         - if:
             condition:
-              api.connected:
+              lambda: return id(quiet_battery_wake);
             then:
-              - light.turn_on:
-                  id: led
-                  effect: None
+              - light.turn_off: led
             else:
-              - light.turn_on:
-                  id: led
-                  effect: fast_blink
+              - if:
+                  condition:
+                    api.connected:
+                  then:
+                    - light.turn_on:
+                        id: led
+                        effect: None
+                  else:
+                    - light.turn_on:
+                        id: led
+                        effect: fast_blink
 
   - id: feed_reverse
     internal: true
@@ -1087,6 +1697,7 @@ text_sensor:
 ###############################################################################
 sensor:
   - platform: wifi_signal
+    id: wifi_signal_sensor
     name: "Signal"
     update_interval: 60s
 

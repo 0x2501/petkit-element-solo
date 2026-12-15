@@ -26,10 +26,18 @@ substitutions:
   # UNJAM_ATTEMPTS: "2"
   # UNJAM_REVERSE_TIME: "1s"
   # UNJAM_DEAD_TIME: "300ms"
-  # STARTUP_SOUND: "scale_up:d=32,o=5,b=100:c,c#,d#,e,f#,g#,a#,b"
-  # ERROR_SOUND: "siren:d=8,o=5,b=100:d,e,d,e,d,e,d,e"
-  # FEED_SOUND: "feed1:d=4,o=5,b=140:8c,8e,8g,4c6"
-  # CLEAR_SOUND: "scale:o=5,d=32,b=160,b=160:c,d,e,f,g,a,b,c6,b,a,g,f,e,d,c"
+  # STARTUP_SOUND: "startup:d=32,o=5,b=100:c,c#,d#,e,f#,g#,a#,b"
+  # ERROR_SOUND: "error:d=8,o=5,b=100:d,e,d,e,d,e,d,e"
+  # FEED_SOUND: "feed:d=4,o=5,b=140:8c,8e,8g,4c6"
+  # CLEAR_SOUND: "clear:o=5,d=32,b=160,b=160:c,d,e,f,g,a,b,c6,b,a,g,f,e,d,c"
+  # POWER_SOUND: "power:d=4,o=5,b=140:16e,16g,16a,16c"
+  # LOW_BATTERY_SOUND: "low_battery:d=8,o=5,b=100:f,8p,f"
+  # BATTERY_SLEEP_GRACE_PERIOD: "5min"
+  # BATTERY_CHECKIN_INTERVAL: "600"
+  # BATTERY_WIFI_TIMEOUT: "20s"
+  # BATTERY_HA_CHECKIN_DURATION: "10s"
+  # BATTERY_SCHEDULE_WAKE_LEAD: "15"
+  # BATTERY_BUTTON_LONG_PRESS_TIME: "1s"
 
 packages:
   petkit_element_solo:
